@@ -27,7 +27,7 @@ DynamicRange get_dynamic_range(const char* range)
 {
     if (strcmp(range, "DolbyVision") == 0 || strcmp(range, "dolbyHdr") == 0) {
         return DOLBYVISION;
-    } else if (strstr(range, "hdr") != NULL || strstr(range, "HDR") != NULL) {
+    } else if (strstr(range, "hdr") != NULL || strstr(range, "HDR") != NULL || strstr(range, "HLG") != NULL || strstr(range, "hlg") != NULL) {
         return HDR10;
     } else if (strcmp(range, "sdr") == 0 || strcmp(range, "none") == 0) {
         return SDR;
@@ -48,7 +48,7 @@ int do_http_post(char* url, const char* post_body, char** response_body, int out
         goto exit;
     }
 
-    sprintf(command, "curl --silent -X POST %s -d '%s'", url, post_body);
+    sprintf(command, "curl --silent --connect-timeout 1 --max-time 2 -X POST %s -d '%s'", url, post_body);
     DBG("do_http_post: Command: %s", command);
 
     FILE* fd = popen(command, "r");
@@ -176,7 +176,7 @@ int get_daemon_flavor(char* host, ushort rpc_port, AmbientLightingDaemon* flavor
     return ret;
 }
 
-int set_hdr_state(char* host, ushort rpc_port, DynamicRange range)
+int set_hdr_state(char* host, ushort rpc_port, DynamicRange range, bool disable_hdr)
 {
     int ret = 0;
 
@@ -191,18 +191,21 @@ int set_hdr_state(char* host, ushort rpc_port, DynamicRange range)
     }
 
     if (daemon_flavor != DAEMON_HYPERHDR) {
-        WARN("set_hdr_state: Daemon is not HyperHDR -> Not submitting HDR state!");
-        return -2;
+        INFO("set_hdr_state: Daemon is %s (not HyperHDR) -> Skipping HDR state update.", daemon_to_string(daemon_flavor));
+        return 1;
     }
 
     jvalue_ref response_body_jval;
     jvalue_ref post_body = jobject_create();
 
+    bool hdr_active = !disable_hdr;
+    DynamicRange effective_range = disable_hdr ? SDR : range;
+
     jobject_set(post_body, j_cstr_to_buffer("command"), jstring_create("videomodehdr"));
-    jobject_set(post_body, j_cstr_to_buffer("HDR"), jnumber_create_i32(1));
+    jobject_set(post_body, j_cstr_to_buffer("HDR"), jnumber_create_i32(hdr_active ? 1 : 0));
 
     const char* lut_filename = "";
-    switch (range) {
+    switch (effective_range) {
     case SDR:
         lut_filename = LUT_FILENAME_SDR;
         break;

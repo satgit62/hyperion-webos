@@ -27,6 +27,7 @@ typedef struct _vtcapture_backend_state {
     char* curr_buff;
     bool buff_valid;
     bool terminate;
+    bool started;
     bool quirk_force_capture;
 } vtcapture_backend_state_t;
 
@@ -55,7 +56,7 @@ int capture_init(cap_backend_config_t* config, void** state_p)
             ret = -1;
             goto err_destroy;
         }
-    } catch (const std::runtime_error& err) {
+    } catch (const std::exception& err) {
         ERR("Could not create vtcapture driver: %s", err.what());
         ret = -1;
         goto err_destroy;
@@ -104,12 +105,10 @@ err_destroy:
 int capture_cleanup(void* state)
 {
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;
-
-    vtCapture_postprocess(self->driver, self->client);
-    vtCapture_finalize(self->driver, self->client);
-    vtCapture_release(self->driver);
+    if (!self) return 0;
+    if (self->started) capture_terminate(state);
+    if (self->driver) { vtCapture_release(self->driver); self->driver = NULL; }
     free(self);
-
     return 0;
 }
 
@@ -132,7 +131,7 @@ int capture_start(void* state)
             fd = open("/dev/forcecapture", O_RDWR);
             if (fd < 0) {
                 ERR("Can't open /dev/forcecapture!");
-                ret = -2;
+                ret = -17;
                 goto err_init;
             }
 
@@ -142,7 +141,7 @@ int capture_start(void* state)
             DBG("Closing /dev/forcecapture");
             close(fd);
         }
-        ret = -2;
+        ret = -17;
         goto err_init;
     } else if (ret == 11) {
 
@@ -197,7 +196,7 @@ int capture_start(void* state)
         goto err_process;
     }
     INFO("vtCapture_process done!");
-
+    self->started = true;
     return 0;
 
 err_process:
@@ -216,14 +215,15 @@ err_init:
 int capture_terminate(void* state)
 {
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;
-
+    if (!self) return 0;
     self->terminate = true;
     self->buff_valid = false;
-
-    vtCapture_stop(self->driver, self->client);
-    vtCapture_postprocess(self->driver, self->client);
-    vtCapture_finalize(self->driver, self->client);
-
+    if (self->started && self->driver) {
+        self->started = false;
+        vtCapture_stop(self->driver, self->client);
+        vtCapture_postprocess(self->driver, self->client);
+        vtCapture_finalize(self->driver, self->client);
+    }
     return 0;
 }
 
@@ -233,8 +233,12 @@ int capture_acquire_frame(void* state, frame_info_t* frame)
     int ret = 0;
 
     if (!self->buff_valid && (ret = vtCapture_currentCaptureBuffInfo(self->driver, &self->buff)) != 0) {
-
+        if (ret == 13) {
+            DBG("vtCapture_currentCaptureBuffInfo() no data yet: %d", ret);
+            return -13;
+        }
         ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);
+        if (ret == 17) return -ret;
         return -1;
     }
 
@@ -287,7 +291,12 @@ int capture_wait(void* state)
 
                 return -99; // Restart video capture
             }
-            return -1;
+            usleep(16000);
+            return -17;
+        } else if (ret == 13) {
+            DBG("vtCapture_currentCaptureBuffInfo() no data yet: %d", ret);
+            usleep(16000);
+            return -13;
         } else if (ret == 12) {
             ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);
             DBG("Returning with video capture stop (-99), to get restarted in next routine.");

@@ -5,6 +5,7 @@
 #include "pthread.h"
 #include "settings.h"
 #include "unicapture.h"
+#include "utils.h"
 #include "version.h"
 #include <errno.h>
 #include <luna-service2/lunaservice.h>
@@ -22,6 +23,9 @@ extern bool LSRegisterPubPriv(const char* name, LSHandle** sh,
     bool public_bus,
     LSError* lserror) __attribute__((weak));
 
+static int last_histogram_fallback_state;
+static void service_on_histogram_fallback(void* data, bool active);
+
 void* connection_loop(void* data)
 {
     service_t* service = (service_t*)data;
@@ -35,6 +39,8 @@ void* connection_loop(void* data)
         } else {
             INFO("hyperion-client connected!");
             service->connected = true;
+            last_histogram_fallback_state = -1;
+            service_on_histogram_fallback(service, service->unicapture.fallback_video_running);
             while (service->connection_loop_running) {
                 if (hyperion_read() < 0) {
                     ERR("Error! Connection timeout.");
@@ -67,6 +73,36 @@ int service_feed_frame(void* data __attribute__((unused)), int width, int height
     return 0;
 }
 
+static int last_histogram_fallback_state = -1;
+static bool hyperhdr_hdr_supported = true;
+
+static void service_on_histogram_fallback(void* data, bool active)
+{
+    service_t* service = (service_t*)data;
+    if (service == NULL || service->settings == NULL || service->settings->no_hdr || !hyperhdr_hdr_supported)
+        return;
+
+    int new_state = active ? 1 : 0;
+    if (last_histogram_fallback_state == new_state)
+        return;
+
+    if (!service->connected || service->power_paused) {
+        return;
+    }
+
+    char* host = service->settings->unix_socket ? "127.0.0.1" : service->settings->address;
+    INFO("Histogram fallback %s: setting HyperHDR tone mapping to %s", active ? "active" : "ended", active ? "OFF (0)" : "ON (1)");
+    int hdr_ret = set_hdr_state(host, RPC_PORT, service->last_tv_range, active);
+    if (hdr_ret == 1) {
+        hyperhdr_hdr_supported = false;
+        last_histogram_fallback_state = new_state;
+    } else if (hdr_ret != 0) {
+        WARN("service_on_histogram_fallback: set_hdr_state failed (will retry on next state change)");
+    } else {
+        last_histogram_fallback_state = new_state;
+    }
+}
+
 int service_feed_nv12_frame(void* data __attribute__((unused)), int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv)
 {
     int ret;
@@ -90,6 +126,10 @@ int service_init(service_t* service, settings_t* settings)
     service->unicapture.target_format = settings->send_nv12 ? PIXFMT_YUV420_SEMI_PLANAR : PIXFMT_RGB;
     service->unicapture.callback = &service_feed_frame;
     service->unicapture.callback_nv12 = &service_feed_nv12_frame;
+    service->unicapture.fallback_callback = &service_on_histogram_fallback;
+    service->last_tv_range = (DynamicRange)0;
+    last_histogram_fallback_state = -1;
+    hyperhdr_hdr_supported = true;
     service->unicapture.callback_data = (void*)service;
     service->unicapture.dump_frames = settings->dump_frames;
 
@@ -97,6 +137,9 @@ int service_init(service_t* service, settings_t* settings)
 
     return 0;
 }
+
+static capture_backend_t fallback_video_backend;
+static bool fallback_backend_initialized = false;
 
 void service_init_backends(service_t* service)
 {
@@ -109,6 +152,7 @@ void service_init_backends(service_t* service)
     config.quirks = settings->quirks;
 
     const char* const ui_backends[] = { "libgm_backend.so", "libhalgal_backend.so", NULL };
+    service->unicapture.video_config = config;
     const char* const video_backends[] = { "libvtcapture_backend.so", "libdile_vt_backend.so", NULL };
     char backend_name[FILENAME_MAX] = { 0 };
 
@@ -134,6 +178,13 @@ void service_init_backends(service_t* service)
         }
     }
 
+    if (settings->histogram_profile != NULL && strlen(settings->histogram_profile) > 0) {
+        setenv("HYPERION_HISTOGRAM_PROFILE", settings->histogram_profile, 1);
+    }
+    if (settings->histogram_geometry != NULL && strlen(settings->histogram_geometry) > 0) {
+        setenv("HYPERION_HISTOGRAM_GEOMETRY", settings->histogram_geometry, 1);
+    }
+
     if (!service->video_backend_initialized) {
         service->unicapture.video_capture = NULL;
 
@@ -153,6 +204,23 @@ void service_init_backends(service_t* service)
                     service->video_backend_initialized = true;
                 }
             }
+
+            if (settings->histogram_fallback) {
+                if (!fallback_backend_initialized && service->video_backend.name != NULL && strcmp(service->video_backend.name, "libvtcapture_backend.so") == 0) {
+                    if (unicapture_init_backend(&config, &fallback_video_backend, "libhistogram_backend.so") == 0) {
+                        INFO("Histogram fallback backend ready (profile: %s).",
+                            settings->histogram_profile ? settings->histogram_profile : "default");
+                        service->unicapture.fallback_video_capture = &fallback_video_backend;
+                        fallback_backend_initialized = true;
+                    } else {
+                        WARN("Histogram fallback backend could not be initialized.");
+                    }
+                } else if (fallback_backend_initialized) {
+                    service->unicapture.fallback_video_capture = &fallback_video_backend;
+                }
+            } else {
+                INFO("Histogram fallback disabled by configuration.");
+            }
         }
     }
 }
@@ -165,10 +233,19 @@ void service_destroy_backends(service_t* service)
         service->ui_backend_initialized = false;
     }
 
-    if (service->video_backend_initialized && service->video_backend.cleanup) {
+    if (service->video_backend_initialized && service->video_backend.cleanup && service->video_backend.state != NULL) {
         DBG("Cleaning up video backend...");
         DBG("Result: %d", service->video_backend.cleanup(service->video_backend.state));
         service->video_backend_initialized = false;
+    }
+
+    if (service->unicapture.fallback_video_capture != NULL && service->unicapture.fallback_video_capture->cleanup) {
+        DBG("Cleaning up Histogram fallback backend...");
+        service->unicapture.fallback_video_capture->cleanup(service->unicapture.fallback_video_capture->state);
+        free(service->unicapture.fallback_video_capture->name);
+        memset(service->unicapture.fallback_video_capture, 0, sizeof(capture_backend_t));
+        service->unicapture.fallback_video_capture = NULL;
+        fallback_backend_initialized = false;
     }
 }
 
@@ -264,8 +341,11 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("version"), jstring_create(HYPERION_WEBOS_VERSION));
     jobject_set(jobj, j_cstr_to_buffer("isRunning"), jboolean_create(service->running));
     jobject_set(jobj, j_cstr_to_buffer("connected"), jboolean_create(service->connected));
-    jobject_set(jobj, j_cstr_to_buffer("videoBackend"), service->video_backend.name ? jstring_create(service->video_backend.name) : jnull());
-    jobject_set(jobj, j_cstr_to_buffer("videoRunning"), jboolean_create(service->unicapture.video_capture_running));
+    bool fallback_active = service->unicapture.fallback_video_running && service->unicapture.fallback_video_capture && service->unicapture.fallback_video_capture->name;
+    const char* active_video_name = fallback_active ? service->unicapture.fallback_video_capture->name : service->video_backend.name;
+    bool any_video_running = service->unicapture.video_capture_running || service->unicapture.fallback_video_running;
+    jobject_set(jobj, j_cstr_to_buffer("videoBackend"), active_video_name ? jstring_create(active_video_name) : jnull());
+    jobject_set(jobj, j_cstr_to_buffer("videoRunning"), jboolean_create(any_video_running));
     jobject_set(jobj, j_cstr_to_buffer("uiBackend"), service->ui_backend.name ? jstring_create(service->ui_backend.name) : jnull());
     jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(service->unicapture.ui_capture_running));
     jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(service->unicapture.metrics.framerate));
@@ -394,6 +474,8 @@ static bool power_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg,
     const char* state_str = state_buf.m_str;
     bool target_state = strcmp(state_str, "Active") == 0;
 
+    const bool pf = !target_state;
+    __atomic_store(&service->unicapture.power_paused, &pf, __ATOMIC_RELAXED);
     if (!service->running && target_state && service->power_paused) {
         INFO("Resuming after power pause...");
         service->power_paused = false;
@@ -438,10 +520,14 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
     if (jis_array(video_ref) && jarray_size(video_ref) == 0) {
         // No video: the last rate says nothing about the next one.
         const double no_fps = 0;
+        const bool no_video = false;
         __atomic_store(&service->unicapture.source_fps, &no_fps, __ATOMIC_RELAXED);
+        __atomic_store(&service->unicapture.video_active, &no_video, __ATOMIC_RELAXED);
         j_release(&parsed);
         return false;
     }
+    const bool has_video = true;
+    __atomic_store(&service->unicapture.video_active, &has_video, __ATOMIC_RELAXED);
     jvalue_ref video_0_ref = jarray_get(video_ref, 0); // should always be index 0 = main screen ?!
     if (jis_null(video_0_ref) || !jis_valid(video_0_ref)) {
         j_release(&parsed);
@@ -473,11 +559,19 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
     raw_buffer hdr_type_buf = jstring_get(hdr_type_ref);
     const char* hdr_type_str = hdr_type_buf.m_str;
     INFO("videooutput_callback: hdrType: %s", hdr_type_str);
-
     DynamicRange range = get_dynamic_range(hdr_type_str);
-    int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range);
-    if (ret != 0) {
-        ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
+    if (service->last_tv_range != range) {
+        uint64_t u = getticks_us();
+        __atomic_store(&service->unicapture.source_changed_us, &u, __ATOMIC_RELAXED);
+    }
+    service->last_tv_range = range;
+    if (hyperhdr_hdr_supported && !service->power_paused && !service->unicapture.fallback_video_running) {
+        int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range, false);
+        if (ret == 1) {
+            hyperhdr_hdr_supported = false;
+        } else if (ret != 0) {
+            ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
+        }
     }
 
     jstring_free_buffer(hdr_type_buf);
@@ -524,9 +618,18 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
     INFO("picture_callback: dynamicRange: %s", dynamic_range_str);
 
     DynamicRange range = get_dynamic_range(dynamic_range_str);
-    int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range);
-    if (ret != 0) {
-        ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
+    if (service->last_tv_range != range) {
+        uint64_t u = getticks_us();
+        __atomic_store(&service->unicapture.source_changed_us, &u, __ATOMIC_RELAXED);
+    }
+    service->last_tv_range = range;
+    if (hyperhdr_hdr_supported && !service->power_paused && !service->unicapture.fallback_video_running) {
+        int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range, false);
+        if (ret == 1) {
+            hyperhdr_hdr_supported = false;
+        } else if (ret != 0) {
+            ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
+        }
     }
 
     jstring_free_buffer(dynamic_range_buf);

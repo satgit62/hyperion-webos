@@ -77,10 +77,14 @@ typedef struct _capture_backend {
  */
 typedef int (*unicapture_imagedata_callback_t)(void* data, int width, int height, uint8_t* rgb_data);
 typedef int (*unicapture_imagedata_nv12_callback_t)(void* data, int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv);
+typedef void (*unicapture_fallback_callback_t)(void* data, bool active);
 
 typedef struct _unicapture_state {
     capture_backend_t* ui_capture;
     capture_backend_t* video_capture;
+    capture_backend_t* fallback_video_capture;
+    cap_backend_config_t video_config;
+    volatile bool vsync_in_video_wait;
 
     bool vsync;
     uint32_t fps;
@@ -94,14 +98,22 @@ typedef struct _unicapture_state {
     bool video_capture_restart;
     uint64_t video_capture_rate_restart; // when it was last restarted for its frame rate, us
     double source_fps; // of the video playing, 0 when not known; set from any thread
+    bool video_active; // true when videooutput reports an active video stream
+    bool power_paused;
+    uint64_t source_changed_us;
+    bool fallback_video_running;
+    bool vtcapture_stalled;
+    unsigned vtcapture_stall_count;
 
     bool vsync_thread_running;
     pthread_t vsync_thread;
     pthread_mutex_t vsync_lock;
+    pthread_mutex_t video_lock;
     pthread_cond_t vsync_cond;
 
     unicapture_imagedata_callback_t callback;
     unicapture_imagedata_nv12_callback_t callback_nv12;
+    unicapture_fallback_callback_t fallback_callback;
     void* callback_data;
 
     bool dump_frames;
