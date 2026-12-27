@@ -112,16 +112,36 @@ int capture_cleanup(void* state)
     return 0;
 }
 
+static bool recreate_driver(vtcapture_backend_state_t* self)
+{
+    if (self->driver) {
+        vtCapture_release(self->driver);
+        self->driver = NULL;
+    }
+    try {
+        self->driver = vtCapture_create();
+    } catch (const std::exception& err) {
+        ERR("Could not recreate vtcapture driver: %s", err.what());
+        self->driver = NULL;
+        return false;
+    }
+    return self->driver != NULL;
+}
+
 int capture_start(void* state)
 {
     int ret;
     const VT_CALLER_T* caller = "hyperion-webos_service";
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;
 
+    if (!self->driver && !recreate_driver(self)) {
+        ERR("vtCapture driver unavailable.");
+        return -1;
+    }
+
     snprintf(self->client, sizeof(self->client), "%s", "00");
 
     if ((ret = vtCapture_init(self->driver, caller, self->client)) == 17) {
-
         ERR("vtCapture_init not ready yet return: %d", ret);
         // Quirk
         if (self->quirk_force_capture) {
@@ -131,8 +151,8 @@ int capture_start(void* state)
             fd = open("/dev/forcecapture", O_RDWR);
             if (fd < 0) {
                 ERR("Can't open /dev/forcecapture!");
-                ret = -17;
-                goto err_init;
+                recreate_driver(self);
+                return -17;
             }
 
             INFO("QUIRK_VTCAPTURE_FORCE_CAPTURE: Calling interface with FC_K6HP");
@@ -141,23 +161,20 @@ int capture_start(void* state)
             DBG("Closing /dev/forcecapture");
             close(fd);
         }
-        ret = -17;
-        goto err_init;
+        recreate_driver(self);
+        return -17;
     } else if (ret == 11) {
-
         ERR("vtCapture_init failed: %d Permission denied!", ret);
-        ret = -3;
-        goto err_init;
+        recreate_driver(self);
+        return -3;
     } else if (ret != 0) {
-
         ERR("vtCapture_init failed: %d", ret);
-        ret = -4;
-        goto err_init;
+        recreate_driver(self);
+        return -4;
     }
     INFO("vtCapture_init done! Caller_ID: %s Client ID: %s", caller, self->client);
 
     if ((ret = vtCapture_preprocess(self->driver, self->client, &self->props)) == 1) {
-
         ERR("vtCapture_preprocess not ready yet return: %d", ret);
         ret = -5;
         goto err_preprocess;
@@ -170,7 +187,6 @@ int capture_start(void* state)
 
     _LibVtCapturePlaneInfo plane;
     if ((ret = vtCapture_planeInfo(self->driver, self->client, &plane)) != 0) {
-
         ERR("vtCapture_planeInfo failed: %d", ret);
         ret = -7;
         goto err_planeinfo;
@@ -186,11 +202,11 @@ int capture_start(void* state)
 
     self->terminate = false;
     self->buff_valid = false;
+    self->curr_buff = NULL;
 
     INFO("vtcapture initialization finished.");
 
     if ((ret = vtCapture_process(self->driver, self->client)) != 0) {
-
         ERR("vtCapture_process failed: %d", ret);
         ret = -1;
         goto err_process;
@@ -207,8 +223,7 @@ err_planeinfo:
 
 err_preprocess:
     vtCapture_finalize(self->driver, self->client);
-
-err_init:
+    recreate_driver(self);
     return ret;
 }
 
@@ -218,11 +233,13 @@ int capture_terminate(void* state)
     if (!self) return 0;
     self->terminate = true;
     self->buff_valid = false;
+    self->curr_buff = NULL;
     if (self->started && self->driver) {
         self->started = false;
         vtCapture_stop(self->driver, self->client);
         vtCapture_postprocess(self->driver, self->client);
         vtCapture_finalize(self->driver, self->client);
+        recreate_driver(self);
     }
     return 0;
 }
