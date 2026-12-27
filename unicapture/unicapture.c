@@ -386,53 +386,73 @@ void* unicapture_run(void* data)
                     histogram_idle_until = now + 10000000ULL;
                 }
             }
-            uint64_t sc = 0; __atomic_load(&this->source_changed_us, &sc, __ATOMIC_RELAXED);
-            bool st = (sc != 0 && (now - sc) >= 1000000ULL && sc > last_primary_probe);
-            if (histogram_fallback_active && (st || (!this->fallback_video_running && (now - last_primary_probe) > probe_interval_us)) && video_capture != NULL) {
+            uint64_t sc = 0;
+            __atomic_load(&this->source_changed_us, &sc, __ATOMIC_RELAXED);
+            bool retry_after_change = (sc != 0 && (now - sc) >= 1500000ULL && (now - sc) <= 6000000ULL && (now - last_primary_probe) >= 1500000ULL);
+            bool periodic_probe = ((now - last_primary_probe) >= probe_interval_us);
+
+            if (histogram_fallback_active && (retry_after_change || periodic_probe) && video_capture != NULL) {
                 last_primary_probe = now;
                 pthread_mutex_lock(&this->video_lock);
+
+                if (this->fallback_video_running) {
+                    fallback_video_capture->terminate(fallback_video_capture->state);
+                    this->fallback_video_running = false;
+                    usleep(100000);
+                }
+
                 this->vtcapture_stalled = false;
                 this->vtcapture_stall_count = 0;
+
                 if (video_capture->state == NULL && video_capture->init) {
-                    if (video_capture->init(&this->video_config, &video_capture->state) != 0) video_capture->state = NULL;
+                    if (video_capture->init(&this->video_config, &video_capture->state) != 0) {
+                        video_capture->state = NULL;
+                    }
                 }
+
                 int probe_rc = (video_capture->state != NULL) ? video_capture->start(video_capture->state) : -17;
                 bool frame_verified = false;
+
                 if (probe_rc == 0) {
                     frame_info_t pf = { PIXFMT_INVALID };
-                    usleep(35000);
-                    if (video_capture->acquire_frame(video_capture->state, &pf) == 0 && pf.pixel_format != PIXFMT_INVALID) {
-                        if (video_capture->release_frame) video_capture->release_frame(video_capture->state, &pf);
-                        frame_verified = true;
-                    } else {
-                        probe_rc = -17;
+                    for (int attempt = 0; attempt < 5; attempt++) {
+                        usleep(25000);
+                        if (video_capture->acquire_frame(video_capture->state, &pf) == 0 && pf.pixel_format != PIXFMT_INVALID) {
+                            if (video_capture->release_frame) {
+                                video_capture->release_frame(video_capture->state, &pf);
+                            }
+                            frame_verified = true;
+                            break;
+                        }
+                    }
+                    if (!frame_verified) {
+                        probe_rc = -13;
                         video_capture->terminate(video_capture->state);
                     }
                 }
+
                 if (frame_verified) {
-                    if (this->fallback_video_running) { fallback_video_capture->terminate(fallback_video_capture->state); this->fallback_video_running = false; }
-                    video_capture->terminate(video_capture->state);
-                    if (video_capture->init && video_capture->init(&this->video_config, &video_capture->state) == 0) { video_capture->start(video_capture->state); }
                     home_probe_hits = 0;
-                    probe_interval_us = 3500000;
+                    probe_interval_us = 10000000ULL;
                     INFO("Unprotected video verified again, switching back to primary video capture");
-                    if (this->fallback_callback) this->fallback_callback(this->callback_data, false);
                     histogram_fallback_active = false;
                     this->video_capture_running = true;
                     video_acquire_failures = 0;
-                } else if (!this->fallback_video_running) {
+                    if (this->fallback_callback) {
+                        this->fallback_callback(this->callback_data, false);
+                    }
+                } else {
                     if (probe_rc != -17 && probe_rc != -5 && ++home_probe_hits >= 2) {
                         home_probe_hits = 0;
-                        probe_interval_us = 3500000;
+                        probe_interval_us = 10000000ULL;
                         INFO("Fallback session ended (Home/UI active, rc=%d), returning to UI capture", probe_rc);
-                        if (this->fallback_callback) this->fallback_callback(this->callback_data, false);
                         histogram_fallback_active = false;
                         video_acquire_failures = 0;
-                    } else {
-                        if (probe_rc == -17 && probe_interval_us < 12000000) {
-                            probe_interval_us *= 2;
-                            if (probe_interval_us > 12000000) probe_interval_us = 12000000;
+                        if (this->fallback_callback) {
+                            this->fallback_callback(this->callback_data, false);
                         }
+                    } else {
+                        probe_interval_us = 10000000ULL;
                         last_fallback_start = 0;
                     }
                 }
