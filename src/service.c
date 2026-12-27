@@ -23,7 +23,6 @@ extern bool LSRegisterPubPriv(const char* name, LSHandle** sh,
     bool public_bus,
     LSError* lserror) __attribute__((weak));
 
-static int last_histogram_fallback_state;
 static void service_on_histogram_fallback(void* data, bool active);
 
 void* connection_loop(void* data)
@@ -39,7 +38,6 @@ void* connection_loop(void* data)
         } else {
             INFO("hyperion-client connected!");
             service->connected = true;
-            last_histogram_fallback_state = -1;
             service_on_histogram_fallback(service, service->unicapture.fallback_video_running);
             while (service->connection_loop_running) {
                 if (hyperion_read() < 0) {
@@ -73,34 +71,52 @@ int service_feed_frame(void* data __attribute__((unused)), int width, int height
     return 0;
 }
 
+static pthread_mutex_t hdr_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static int last_histogram_fallback_state = -1;
 static bool hyperhdr_hdr_supported = true;
 
 static void service_on_histogram_fallback(void* data, bool active)
 {
     service_t* service = (service_t*)data;
-    if (service == NULL || service->settings == NULL || service->settings->no_hdr || !hyperhdr_hdr_supported)
+    if (service == NULL || service->settings == NULL || service->settings->no_hdr)
         return;
+
+    pthread_mutex_lock(&hdr_state_lock);
+    if (!hyperhdr_hdr_supported) {
+        pthread_mutex_unlock(&hdr_state_lock);
+        return;
+    }
 
     int new_state = active ? 1 : 0;
-    if (last_histogram_fallback_state == new_state)
+    if (!active && last_histogram_fallback_state == 0) {
+        pthread_mutex_unlock(&hdr_state_lock);
         return;
+    }
 
     if (!service->connected || service->power_paused) {
+        last_histogram_fallback_state = -1;
+        pthread_mutex_unlock(&hdr_state_lock);
         return;
     }
 
     char* host = service->settings->unix_socket ? "127.0.0.1" : service->settings->address;
+    DynamicRange range = service->last_tv_range;
+    pthread_mutex_unlock(&hdr_state_lock);
+
     INFO("Histogram fallback %s: setting HyperHDR tone mapping to %s", active ? "active" : "ended", active ? "OFF (0)" : "ON (1)");
-    int hdr_ret = set_hdr_state(host, RPC_PORT, service->last_tv_range, active);
+    int hdr_ret = set_hdr_state(host, RPC_PORT, range, active);
+
+    pthread_mutex_lock(&hdr_state_lock);
     if (hdr_ret == 1) {
         hyperhdr_hdr_supported = false;
         last_histogram_fallback_state = new_state;
     } else if (hdr_ret != 0) {
-        WARN("service_on_histogram_fallback: set_hdr_state failed (will retry on next state change)");
+        WARN("service_on_histogram_fallback: set_hdr_state failed (will retry)");
+        last_histogram_fallback_state = -1;
     } else {
         last_histogram_fallback_state = new_state;
     }
+    pthread_mutex_unlock(&hdr_state_lock);
 }
 
 int service_feed_nv12_frame(void* data __attribute__((unused)), int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv)
@@ -565,14 +581,19 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
         __atomic_store(&service->unicapture.source_changed_us, &u, __ATOMIC_RELAXED);
     }
     service->last_tv_range = range;
+    pthread_mutex_lock(&hdr_state_lock);
     if (hyperhdr_hdr_supported && !service->power_paused && !service->unicapture.fallback_video_running) {
+        last_histogram_fallback_state = 0;
+        pthread_mutex_unlock(&hdr_state_lock);
         int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range, false);
+        pthread_mutex_lock(&hdr_state_lock);
         if (ret == 1) {
             hyperhdr_hdr_supported = false;
         } else if (ret != 0) {
             ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
         }
     }
+    pthread_mutex_unlock(&hdr_state_lock);
 
     jstring_free_buffer(hdr_type_buf);
     j_release(&parsed);
@@ -623,14 +644,19 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
         __atomic_store(&service->unicapture.source_changed_us, &u, __ATOMIC_RELAXED);
     }
     service->last_tv_range = range;
+    pthread_mutex_lock(&hdr_state_lock);
     if (hyperhdr_hdr_supported && !service->power_paused && !service->unicapture.fallback_video_running) {
+        last_histogram_fallback_state = 0;
+        pthread_mutex_unlock(&hdr_state_lock);
         int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range, false);
+        pthread_mutex_lock(&hdr_state_lock);
         if (ret == 1) {
             hyperhdr_hdr_supported = false;
         } else if (ret != 0) {
             ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
         }
     }
+    pthread_mutex_unlock(&hdr_state_lock);
 
     jstring_free_buffer(dynamic_range_buf);
     j_release(&parsed);
