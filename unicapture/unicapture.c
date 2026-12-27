@@ -238,6 +238,9 @@ void* unicapture_run(void* data)
             last_fallback_start = now;
             if (fallback_video_capture->start(fallback_video_capture->state) == 0) {
                 INFO("Histogram fallback started");
+                if (this->fallback_callback) {
+                    this->fallback_callback(this->callback_data, true);
+                }
                 this->fallback_video_running = true;
                 if (this->fallback_callback) {
                     this->fallback_callback(this->callback_data, true);
@@ -388,17 +391,17 @@ void* unicapture_run(void* data)
             }
             uint64_t sc = 0;
             __atomic_load(&this->source_changed_us, &sc, __ATOMIC_RELAXED);
-            bool retry_after_change = (sc != 0 && (now - sc) >= 1500000ULL && (now - sc) <= 6000000ULL && (now - last_primary_probe) >= 1500000ULL);
-            bool periodic_probe = ((now - last_primary_probe) >= probe_interval_us);
+            bool retry_after_change = (sc != 0 && (now - sc) >= 2000000ULL && (now - sc) <= 8000000ULL && (now - last_primary_probe) >= 2000000ULL);
+            bool periodic_probe = (!this->fallback_video_running && (now - last_primary_probe) >= probe_interval_us);
 
             if (histogram_fallback_active && (retry_after_change || periodic_probe) && video_capture != NULL) {
                 last_primary_probe = now;
                 pthread_mutex_lock(&this->video_lock);
 
-                if (this->fallback_video_running) {
+                if (this->fallback_video_running && retry_after_change) {
                     fallback_video_capture->terminate(fallback_video_capture->state);
                     this->fallback_video_running = false;
-                    usleep(100000);
+                    usleep(120000);
                 }
 
                 this->vtcapture_stalled = false;
@@ -415,14 +418,17 @@ void* unicapture_run(void* data)
 
                 if (probe_rc == 0) {
                     frame_info_t pf = { PIXFMT_INVALID };
-                    for (int attempt = 0; attempt < 5; attempt++) {
-                        usleep(25000);
+                    int valid_frames = 0;
+                    for (int attempt = 0; attempt < 8; attempt++) {
+                        usleep(30000);
                         if (video_capture->acquire_frame(video_capture->state, &pf) == 0 && pf.pixel_format != PIXFMT_INVALID) {
                             if (video_capture->release_frame) {
                                 video_capture->release_frame(video_capture->state, &pf);
                             }
-                            frame_verified = true;
-                            break;
+                            if (++valid_frames >= 2) {
+                                frame_verified = true;
+                                break;
+                            }
                         }
                     }
                     if (!frame_verified) {
@@ -441,7 +447,7 @@ void* unicapture_run(void* data)
                     if (this->fallback_callback) {
                         this->fallback_callback(this->callback_data, false);
                     }
-                } else {
+                } else if (!this->fallback_video_running) {
                     if (probe_rc != -17 && probe_rc != -5 && ++home_probe_hits >= 2) {
                         home_probe_hits = 0;
                         probe_interval_us = 10000000ULL;
