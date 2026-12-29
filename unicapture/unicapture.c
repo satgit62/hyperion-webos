@@ -127,8 +127,8 @@ void* unicapture_vsync_handler(void* data)
                 INFO("Video capture restart requested.");
                 pthread_mutex_lock(&this->vsync_lock);
                 this->video_capture_restart = true;
-                if (is_vtcapture && ++this->vtcapture_stall_count >= 2 && this->fallback_video_capture != NULL) {
-                    WARN("Primary video capture stalled (%u times), enabling Histogram fallback...", this->vtcapture_stall_count);
+                if (is_vtcapture && this->fallback_video_capture != NULL) {
+                    WARN("Primary video capture stalled (rc=-99), enabling Histogram fallback...");
                     this->vtcapture_stalled = true;
                 }
                 pthread_mutex_unlock(&this->vsync_lock);
@@ -197,6 +197,8 @@ void* unicapture_run(void* data)
     unsigned home_probe_hits = 0;
     unsigned video_acquire_failures = 0;
     bool histogram_fallback_active = false;
+    bool histogram_had_frame = false;
+    unsigned empty_histogram_sessions = 0;
     uint64_t last_ui_start = 0;
 
     converter_t ui_converter;
@@ -206,10 +208,6 @@ void* unicapture_run(void* data)
     converter_init(&ui_converter);
     converter_init(&video_converter);
     converter_init(&final_converter);
-
-    pthread_mutex_init(&this->vsync_lock, NULL);
-    pthread_mutex_init(&this->video_lock, NULL);
-    pthread_cond_init(&this->vsync_cond, NULL);
 
     frame_info_t blended_frame = { PIXFMT_INVALID };
     frame_info_t final_frame = { PIXFMT_INVALID };
@@ -222,8 +220,12 @@ void* unicapture_run(void* data)
 
     while (this->running) {
         uint64_t now = getticks_us();
-        bool pp = false; __atomic_load(&this->power_paused, &pp, __ATOMIC_RELAXED);
-        if (pp) { usleep(100000); continue; }
+        bool pp = false;
+        __atomic_load(&this->power_paused, &pp, __ATOMIC_RELAXED);
+        if (pp) {
+            usleep(100000);
+            continue;
+        }
 
         if ((now - last_ui_start) > 1000000 && ui_capture != NULL && !this->ui_capture_running) {
             last_ui_start = now;
@@ -238,13 +240,8 @@ void* unicapture_run(void* data)
             last_fallback_start = now;
             if (fallback_video_capture->start(fallback_video_capture->state) == 0) {
                 INFO("Histogram fallback started");
-                if (this->fallback_callback) {
-                    this->fallback_callback(this->callback_data, true);
-                }
                 this->fallback_video_running = true;
-                if (this->fallback_callback) {
-                    this->fallback_callback(this->callback_data, true);
-                }
+                histogram_had_frame = false;
                 last_primary_probe = now;
                 probe_interval_us = 3500000;
                 home_probe_hits = 0;
@@ -282,10 +279,13 @@ void* unicapture_run(void* data)
             } else if ((start_rc == -13 || start_rc == -17 || start_rc == 17 || this->vtcapture_stalled) && fallback_video_capture != NULL && !this->fallback_video_running && video_capture->name && strstr(video_capture->name, "vtcapture") != NULL) {
                 bool video_active = false;
                 __atomic_load(&this->video_active, &video_active, __ATOMIC_RELAXED);
-                if (video_active) {
+                uint64_t sc = 0;
+                __atomic_load(&this->source_changed_us, &sc, __ATOMIC_RELAXED);
+                if (sc != 0 && (now - sc) < 3000000ULL) {
                     histogram_idle_until = 0;
+                    empty_histogram_sessions = 0;
                 }
-                if (video_active || this->vtcapture_stalled || now >= histogram_idle_until) {
+                if (this->vtcapture_stalled || now >= histogram_idle_until) {
                     INFO("Starting Histogram fallback (rc=%d, active=%d, stalled=%d)...", start_rc, video_active, this->vtcapture_stalled);
                     histogram_fallback_active = true;
                     probe_interval_us = 12000000;
@@ -301,7 +301,7 @@ void* unicapture_run(void* data)
         uint64_t frame_start = getticks_us();
 
         pthread_mutex_lock(&this->vsync_lock);
-        if (!this->video_capture_restart) {
+        if (this->running && !this->video_capture_restart) {
             pthread_cond_wait(&this->vsync_cond, &this->vsync_lock);
         }
         uint64_t frame_wait = getticks_us();
@@ -316,6 +316,10 @@ void* unicapture_run(void* data)
             this->video_capture_restart = false;
         }
         pthread_mutex_unlock(&this->vsync_lock);
+
+        if (!this->running) {
+            break;
+        }
 
         frame_info_t ui_frame = { PIXFMT_INVALID };
         frame_info_t ui_frame_converted = { PIXFMT_INVALID };
@@ -361,37 +365,58 @@ void* unicapture_run(void* data)
             } else {
                 pthread_mutex_unlock(&this->video_lock);
                 video_acquire_failures = 0;
-                if (histogram_fallback_active) { INFO("Unprotected video recovered"); histogram_fallback_active = false; }
+                if (histogram_fallback_active) {
+                    INFO("Unprotected video recovered");
+                    histogram_fallback_active = false;
+                }
             }
         } else {
             pthread_mutex_unlock(&this->video_lock);
         }
 
         if (histogram_fallback_active && fallback_video_capture != NULL) {
-            if (this->fallback_video_running && (ret = fallback_video_capture->acquire_frame(fallback_video_capture->state, &video_frame)) != 0) {
-                video_frame.pixel_format = PIXFMT_INVALID;
-                if (ret == -1) {
-                    fallback_video_capture->terminate(fallback_video_capture->state);
-                    this->fallback_video_running = false;
-                    last_fallback_start = 0;
-                } else if (ret == -2) {
-                    fallback_video_capture->terminate(fallback_video_capture->state);
-                    this->fallback_video_running = false;
-                    if (this->fallback_callback) {
-                        this->fallback_callback(this->callback_data, false);
+            if (this->fallback_video_running) {
+                ret = fallback_video_capture->acquire_frame(fallback_video_capture->state, &video_frame);
+                if (ret == 0) {
+                    if (!histogram_had_frame) {
+                        histogram_had_frame = true;
+                        empty_histogram_sessions = 0;
+                        if (this->fallback_callback) {
+                            this->fallback_callback(this->callback_data, true);
+                        }
                     }
-                    INFO("Histogram stream ended, returning to normal UI/video capture");
-                    histogram_fallback_active = false;
-                    this->vtcapture_stalled = false;
-                    this->vtcapture_stall_count = 0;
-                    video_acquire_failures = 0;
-                    last_video_start = now;
-                    histogram_idle_until = now + 10000000ULL;
+                } else {
+                    video_frame.pixel_format = PIXFMT_INVALID;
+                    if (ret == -1) {
+                        fallback_video_capture->terminate(fallback_video_capture->state);
+                        this->fallback_video_running = false;
+                        last_fallback_start = 0;
+                    } else if (ret == -2) {
+                        fallback_video_capture->terminate(fallback_video_capture->state);
+                        this->fallback_video_running = false;
+                        if (histogram_had_frame && this->fallback_callback) {
+                            this->fallback_callback(this->callback_data, false);
+                        }
+                        INFO("Histogram stream ended, returning to normal UI/video capture");
+                        histogram_fallback_active = false;
+                        this->vtcapture_stalled = false;
+                        this->vtcapture_stall_count = 0;
+                        video_acquire_failures = 0;
+                        last_video_start = now;
+                        if (!histogram_had_frame) {
+                            empty_histogram_sessions++;
+                            uint64_t backoff_s = 10ULL * (empty_histogram_sessions > 3 ? 3 : empty_histogram_sessions);
+                            histogram_idle_until = now + backoff_s * 1000000ULL;
+                        } else {
+                            histogram_idle_until = now + 5000000ULL;
+                        }
+                        histogram_had_frame = false;
+                    }
                 }
             }
             uint64_t sc = 0;
             __atomic_load(&this->source_changed_us, &sc, __ATOMIC_RELAXED);
-            bool retry_after_change = (sc != 0 && (now - sc) >= 2000000ULL && (now - sc) <= 8000000ULL && (now - last_primary_probe) >= 2000000ULL);
+            bool retry_after_change = (sc != 0 && (now - sc) >= 4500000ULL && (now - sc) <= 12000000ULL && (now - last_primary_probe) >= 3000000ULL);
             bool periodic_probe = (!this->fallback_video_running && (now - last_primary_probe) >= probe_interval_us);
 
             if (histogram_fallback_active && (retry_after_change || periodic_probe) && video_capture != NULL) {
@@ -401,7 +426,11 @@ void* unicapture_run(void* data)
                 if (this->fallback_video_running && retry_after_change) {
                     fallback_video_capture->terminate(fallback_video_capture->state);
                     this->fallback_video_running = false;
-                    usleep(120000);
+                    if (histogram_had_frame && this->fallback_callback) {
+                        this->fallback_callback(this->callback_data, false);
+                    }
+                    histogram_had_frame = false;
+                    usleep(350000);
                 }
 
                 this->vtcapture_stalled = false;
@@ -439,14 +468,16 @@ void* unicapture_run(void* data)
 
                 if (frame_verified) {
                     home_probe_hits = 0;
+                    empty_histogram_sessions = 0;
                     probe_interval_us = 10000000ULL;
                     INFO("Unprotected video verified again, switching back to primary video capture");
                     histogram_fallback_active = false;
                     this->video_capture_running = true;
                     video_acquire_failures = 0;
-                    if (this->fallback_callback) {
+                    if (histogram_had_frame && this->fallback_callback) {
                         this->fallback_callback(this->callback_data, false);
                     }
+                    histogram_had_frame = false;
                 } else if (!this->fallback_video_running) {
                     if (probe_rc != -17 && probe_rc != -5 && ++home_probe_hits >= 2) {
                         home_probe_hits = 0;
@@ -454,9 +485,10 @@ void* unicapture_run(void* data)
                         INFO("Fallback session ended (Home/UI active, rc=%d), returning to UI capture", probe_rc);
                         histogram_fallback_active = false;
                         video_acquire_failures = 0;
-                        if (this->fallback_callback) {
+                        if (histogram_had_frame && this->fallback_callback) {
                             this->fallback_callback(this->callback_data, false);
                         }
+                        histogram_had_frame = false;
                     } else {
                         probe_interval_us = 10000000ULL;
                         last_fallback_start = 0;
@@ -614,9 +646,9 @@ void* unicapture_run(void* data)
                 const uint8_t* p = final_frame.planes[0].buffer;
                 size_t mid = ((size_t)(final_frame.height / 2) * (size_t)final_frame.width + (size_t)(final_frame.width / 2)) * 3;
                 INFO("unicapture: sending histogram frame to receiver (%dx%d, fmt=%d, px0=[%u,%u,%u], center=[%u,%u,%u])",
-                     final_frame.width, final_frame.height, final_frame.pixel_format,
-                     (unsigned)p[0], (unsigned)p[1], (unsigned)p[2],
-                     (unsigned)p[mid], (unsigned)p[mid + 1], (unsigned)p[mid + 2]);
+                    final_frame.width, final_frame.height, final_frame.pixel_format,
+                    (unsigned)p[0], (unsigned)p[1], (unsigned)p[2],
+                    (unsigned)p[mid], (unsigned)p[mid + 1], (unsigned)p[mid + 2]);
                 last_hist_log = now;
             }
             this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer);
@@ -668,12 +700,15 @@ void* unicapture_run(void* data)
 
     INFO("Shutting down...");
 
-    if (this->vsync_thread_running) {
+    pthread_mutex_lock(&this->vsync_lock);
+    this->vsync_thread_running = false;
+    pthread_cond_broadcast(&this->vsync_cond);
+    pthread_mutex_unlock(&this->vsync_lock);
+
+    if (this->vsync_thread != 0) {
         DBG("Waiting for vsync thread to finish...");
-        pthread_mutex_lock(&this->vsync_lock);
-        this->vsync_thread_running = false;
-        pthread_mutex_unlock(&this->vsync_lock);
         pthread_join(this->vsync_thread, NULL);
+        this->vsync_thread = 0;
     }
 
     if (this->ui_capture_running) {
@@ -690,13 +725,12 @@ void* unicapture_run(void* data)
     }
     this->video_capture_restart = false;
     pthread_mutex_unlock(&this->video_lock);
-    pthread_mutex_destroy(&this->video_lock);
 
     if (this->fallback_video_running && fallback_video_capture != NULL) {
         DBG("Terminating Histogram fallback capture...");
         fallback_video_capture->terminate(fallback_video_capture->state);
         this->fallback_video_running = false;
-        if (this->fallback_callback) {
+        if (histogram_had_frame && this->fallback_callback) {
             this->fallback_callback(this->callback_data, false);
         }
     }
@@ -713,6 +747,10 @@ void* unicapture_run(void* data)
     converter_release(&ui_converter);
     converter_release(&video_converter);
     converter_release(&final_converter);
+
+    pthread_mutex_destroy(&this->video_lock);
+    pthread_mutex_destroy(&this->vsync_lock);
+    pthread_cond_destroy(&this->vsync_cond);
     DBG("Done!");
 
     return NULL;
@@ -722,6 +760,9 @@ void unicapture_init(unicapture_state_t* this)
 {
     memset(this, 0, sizeof(unicapture_state_t));
     this->vsync = true;
+    pthread_mutex_init(&this->vsync_lock, NULL);
+    pthread_mutex_init(&this->video_lock, NULL);
+    pthread_cond_init(&this->vsync_cond, NULL);
 }
 
 int unicapture_start(unicapture_state_t* this)
@@ -743,6 +784,10 @@ int unicapture_stop(unicapture_state_t* this)
     }
 
     this->running = false;
+    pthread_mutex_lock(&this->vsync_lock);
+    this->vsync_thread_running = false;
+    pthread_cond_broadcast(&this->vsync_cond);
+    pthread_mutex_unlock(&this->vsync_lock);
     pthread_join(this->main_thread, NULL);
 
     return 0;
