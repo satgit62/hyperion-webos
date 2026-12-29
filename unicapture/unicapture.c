@@ -134,7 +134,7 @@ void* unicapture_vsync_handler(void* data)
                 pthread_mutex_unlock(&this->vsync_lock);
             } else if (is_vtcapture && (ret == -17 || ret == -13)) {
                 pthread_mutex_lock(&this->vsync_lock);
-                if (++this->vtcapture_stall_count >= (ret == -17 ? 2 : 15)) {
+                if (++this->vtcapture_stall_count >= (ret == -17 ? 2 : 150)) {
                     if (this->fallback_video_capture != NULL) {
                         WARN("Primary video capture buffer unavailable in wait (rc=%d, %u times), enabling Histogram fallback...", ret, this->vtcapture_stall_count);
                         this->vtcapture_stalled = true;
@@ -340,7 +340,7 @@ void* unicapture_run(void* data)
                 DBG("video_capture acquire_frame failed: %d", ret);
                 video_frame.pixel_format = PIXFMT_INVALID;
                 bool primary_is_vtcapture = (video_capture->name && strstr(video_capture->name, "vtcapture") != NULL);
-                int fail_limit = (ret == -17) ? 2 : 15;
+                int fail_limit = (ret == -17) ? 2 : 150;
                 if (primary_is_vtcapture && (++video_acquire_failures >= (unsigned)fail_limit || this->vtcapture_stalled)) {
                     if (fallback_video_capture != NULL) {
                         INFO("Video buffer unavailable (ret=%d, stalled=%d), pausing primary capture for Histogram fallback...", ret, this->vtcapture_stalled);
