@@ -104,6 +104,7 @@ typedef struct _unicapture_state {
     bool fallback_video_running;
     bool vtcapture_stalled;
     unsigned vtcapture_stall_count;
+    uint64_t vtcapture_eagain_since_us;
 
     bool vsync_thread_running;
     pthread_t vsync_thread;

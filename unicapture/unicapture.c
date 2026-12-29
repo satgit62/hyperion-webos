@@ -134,19 +134,35 @@ void* unicapture_vsync_handler(void* data)
                 pthread_mutex_unlock(&this->vsync_lock);
             } else if (is_vtcapture && (ret == -17 || ret == -13)) {
                 pthread_mutex_lock(&this->vsync_lock);
-                if (++this->vtcapture_stall_count >= (ret == -17 ? 2 : 150)) {
+                bool trigger_fallback = false;
+                if (ret == -17) {
+                    if (++this->vtcapture_stall_count >= 2) {
+                        trigger_fallback = true;
+                    }
+                } else {
+                    uint64_t now_us = getticks_us();
+                    if (this->vtcapture_eagain_since_us == 0) {
+                        this->vtcapture_eagain_since_us = now_us;
+                    }
+                    if ((now_us - this->vtcapture_eagain_since_us) >= 6000000ULL) {
+                        trigger_fallback = true;
+                    }
+                }
+                if (trigger_fallback) {
                     if (this->fallback_video_capture != NULL) {
-                        WARN("Primary video capture buffer unavailable in wait (rc=%d, %u times), enabling Histogram fallback...", ret, this->vtcapture_stall_count);
+                        WARN("Primary video capture buffer unavailable in wait (rc=%d), enabling Histogram fallback...", ret);
                         this->vtcapture_stalled = true;
                     } else {
-                        WARN("Primary video capture buffer unavailable in wait (rc=%d, %u times), restarting video capture...", ret, this->vtcapture_stall_count);
+                        WARN("Primary video capture buffer unavailable in wait (rc=%d), restarting video capture...", ret);
                         this->vtcapture_stall_count = 0;
                     }
+                    this->vtcapture_eagain_since_us = 0;
                     this->video_capture_restart = true;
                 }
                 pthread_mutex_unlock(&this->vsync_lock);
             } else if (ret == 0) {
                 this->vtcapture_stall_count = 0;
+                this->vtcapture_eagain_since_us = 0;
                 if (is_vtcapture) {
                     // Only vtcapture is known to keep its frame divider (see rate_check.h).
                     double source_fps;
@@ -340,7 +356,7 @@ void* unicapture_run(void* data)
                 DBG("video_capture acquire_frame failed: %d", ret);
                 video_frame.pixel_format = PIXFMT_INVALID;
                 bool primary_is_vtcapture = (video_capture->name && strstr(video_capture->name, "vtcapture") != NULL);
-                int fail_limit = (ret == -17) ? 2 : 150;
+                int fail_limit = (ret == -17) ? 2 : 300;
                 if (primary_is_vtcapture && (++video_acquire_failures >= (unsigned)fail_limit || this->vtcapture_stalled)) {
                     if (fallback_video_capture != NULL) {
                         INFO("Video buffer unavailable (ret=%d, stalled=%d), pausing primary capture for Histogram fallback...", ret, this->vtcapture_stalled);
@@ -416,7 +432,7 @@ void* unicapture_run(void* data)
             }
             uint64_t sc = 0;
             __atomic_load(&this->source_changed_us, &sc, __ATOMIC_RELAXED);
-            bool retry_after_change = (sc != 0 && (now - sc) >= 4500000ULL && (now - sc) <= 12000000ULL && (now - last_primary_probe) >= 3000000ULL);
+            bool retry_after_change = (sc != 0 && (now - sc) >= 8000000ULL && (now - sc) <= 18000000ULL && (now - last_primary_probe) >= 4000000ULL);
             bool periodic_probe = (!this->fallback_video_running && (now - last_primary_probe) >= probe_interval_us);
 
             if (histogram_fallback_active && (retry_after_change || periodic_probe) && video_capture != NULL) {
@@ -435,6 +451,7 @@ void* unicapture_run(void* data)
 
                 this->vtcapture_stalled = false;
                 this->vtcapture_stall_count = 0;
+                this->vtcapture_eagain_since_us = 0;
 
                 if (video_capture->state == NULL && video_capture->init) {
                     if (video_capture->init(&this->video_config, &video_capture->state) != 0) {
@@ -448,13 +465,13 @@ void* unicapture_run(void* data)
                 if (probe_rc == 0) {
                     frame_info_t pf = { PIXFMT_INVALID };
                     int valid_frames = 0;
-                    for (int attempt = 0; attempt < 8; attempt++) {
-                        usleep(30000);
+                    for (int attempt = 0; attempt < 12; attempt++) {
+                        usleep(35000);
                         if (video_capture->acquire_frame(video_capture->state, &pf) == 0 && pf.pixel_format != PIXFMT_INVALID) {
                             if (video_capture->release_frame) {
                                 video_capture->release_frame(video_capture->state, &pf);
                             }
-                            if (++valid_frames >= 2) {
+                            if (++valid_frames >= 4) {
                                 frame_verified = true;
                                 break;
                             }
@@ -481,7 +498,7 @@ void* unicapture_run(void* data)
                 } else if (!this->fallback_video_running) {
                     if (probe_rc != -17 && probe_rc != -5 && ++home_probe_hits >= 2) {
                         home_probe_hits = 0;
-                        probe_interval_us = 10000000ULL;
+                        probe_interval_us = 15000000ULL;
                         INFO("Fallback session ended (Home/UI active, rc=%d), returning to UI capture", probe_rc);
                         histogram_fallback_active = false;
                         video_acquire_failures = 0;
