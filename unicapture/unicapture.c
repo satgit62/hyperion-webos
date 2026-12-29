@@ -144,7 +144,7 @@ void* unicapture_vsync_handler(void* data)
                     if (this->vtcapture_eagain_since_us == 0) {
                         this->vtcapture_eagain_since_us = now_us;
                     }
-                    if ((now_us - this->vtcapture_eagain_since_us) >= 6000000ULL) {
+                    if ((now_us - this->vtcapture_eagain_since_us) >= 20000000ULL) {
                         trigger_fallback = true;
                     }
                 }
@@ -356,7 +356,7 @@ void* unicapture_run(void* data)
                 DBG("video_capture acquire_frame failed: %d", ret);
                 video_frame.pixel_format = PIXFMT_INVALID;
                 bool primary_is_vtcapture = (video_capture->name && strstr(video_capture->name, "vtcapture") != NULL);
-                int fail_limit = (ret == -17) ? 2 : 300;
+                int fail_limit = (ret == -17) ? 2 : 1200;
                 if (primary_is_vtcapture && (++video_acquire_failures >= (unsigned)fail_limit || this->vtcapture_stalled)) {
                     if (fallback_video_capture != NULL) {
                         INFO("Video buffer unavailable (ret=%d, stalled=%d), pausing primary capture for Histogram fallback...", ret, this->vtcapture_stalled);
@@ -413,12 +413,16 @@ void* unicapture_run(void* data)
                         if (histogram_had_frame && this->fallback_callback) {
                             this->fallback_callback(this->callback_data, false);
                         }
-                        INFO("Histogram stream ended, returning to normal UI/video capture");
-                        histogram_fallback_active = false;
-                        this->vtcapture_stalled = false;
-                        this->vtcapture_stall_count = 0;
-                        video_acquire_failures = 0;
-                        last_video_start = now;
+                        if (this->vtcapture_stalled) {
+                            INFO("Histogram stream idle while primary video stalled, keeping fallback active");
+                            last_fallback_start = now;
+                        } else {
+                            INFO("Histogram stream ended, returning to normal UI/video capture");
+                            histogram_fallback_active = false;
+                            this->vtcapture_stall_count = 0;
+                            video_acquire_failures = 0;
+                            last_video_start = now;
+                        }
                         if (!histogram_had_frame) {
                             empty_histogram_sessions++;
                             uint64_t backoff_s = 10ULL * (empty_histogram_sessions > 3 ? 3 : empty_histogram_sessions);
