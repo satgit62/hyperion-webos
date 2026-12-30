@@ -1,3 +1,4 @@
+#include "utils.h"
 #define _DEFAULT_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
