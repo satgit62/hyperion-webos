@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DLSYM_ERROR_CHECK()                         \
@@ -160,6 +161,9 @@ void* unicapture_vsync_handler(void* data)
                     this->video_capture_restart = true;
                 }
                 pthread_mutex_unlock(&this->vsync_lock);
+                if (ret == -13 && !trigger_fallback) {
+                    usleep(16000);
+                }
             } else if (ret == 0) {
                 this->vtcapture_stall_count = 0;
                 this->vtcapture_eagain_since_us = 0;
@@ -318,7 +322,14 @@ void* unicapture_run(void* data)
 
         pthread_mutex_lock(&this->vsync_lock);
         if (this->running && !this->video_capture_restart) {
-            pthread_cond_wait(&this->vsync_cond, &this->vsync_lock);
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 100000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&this->vsync_cond, &this->vsync_lock, &ts);
         }
         uint64_t frame_wait = getticks_us();
         const uint64_t rate_restart = this->video_capture_rate_restart;
@@ -356,8 +367,24 @@ void* unicapture_run(void* data)
                 DBG("video_capture acquire_frame failed: %d", ret);
                 video_frame.pixel_format = PIXFMT_INVALID;
                 bool primary_is_vtcapture = (video_capture->name && strstr(video_capture->name, "vtcapture") != NULL);
-                int fail_limit = (ret == -17) ? 2 : 1200;
-                if (primary_is_vtcapture && (++video_acquire_failures >= (unsigned)fail_limit || this->vtcapture_stalled)) {
+                bool acq_fallback = false;
+                if (primary_is_vtcapture) {
+                    if (this->vtcapture_stalled) {
+                        acq_fallback = true;
+                    } else if (ret == -17) {
+                        if (++video_acquire_failures >= 2) {
+                            acq_fallback = true;
+                        }
+                    } else {
+                        if (this->vtcapture_eagain_since_us == 0) {
+                            this->vtcapture_eagain_since_us = now;
+                        }
+                        if ((now - this->vtcapture_eagain_since_us) >= 20000000ULL) {
+                            acq_fallback = true;
+                        }
+                    }
+                }
+                if (acq_fallback) {
                     if (fallback_video_capture != NULL) {
                         INFO("Video buffer unavailable (ret=%d, stalled=%d), pausing primary capture for Histogram fallback...", ret, this->vtcapture_stalled);
                         this->video_capture_running = false;
@@ -804,9 +831,8 @@ int unicapture_stop(unicapture_state_t* this)
         return 1;
     }
 
-    this->running = false;
     pthread_mutex_lock(&this->vsync_lock);
-    this->vsync_thread_running = false;
+    this->running = false;
     pthread_cond_broadcast(&this->vsync_cond);
     pthread_mutex_unlock(&this->vsync_lock);
     pthread_join(this->main_thread, NULL);
